@@ -1,0 +1,20 @@
+﻿EcheckFoodBot/
+├── bot.py              ← только точка входа (~80 строк)
+├── config.py           ← конфигурация
+├── database.py         ← работа с БД
+├── ai_service.py       ← запросы к OpenRouter
+├── analyzers.py        ← локальная логика
+├── scheduler.py        ← планировщик напоминаний
+├── routers/            ← НОВАЯ ПАПКА
+│   ├── __init__.py
+│   ├── common.py       ← общие клавиатуры, FSM, утилиты
+│   ├── start.py        ← /start, /info, меню
+│   ├── label.py        ← проверка этикеток
+│   ├── meal.py         ← анализ блюд
+│   ├── reminders.py    ← напоминания
+│   ├── daily.py        ← рацион и отчёты
+│   └── admin.py        ← /stats, /mystats, /quantity
+├── e_additives.json
+├── bad_ingredients.json
+├── requirements.txt
+└── Dockerfile
