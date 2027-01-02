@@ -391,7 +391,7 @@ async def improve_nutrition(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    from database import get_week_meals_history, calculate_daily_goals, count_menu_generations_today
+    from database import get_week_meals_history, calculate_daily_goals, count_menu_generations_today, consume_ai_request
     meals_history = await get_week_meals_history(user_id)
 
     if len(meals_history) < 3:
@@ -413,7 +413,11 @@ async def improve_nutrition(callback: types.CallbackQuery):
 
     # Счётчик использований (для будущих лимитов Premium)
     today_count = await count_menu_generations_today(user_id)
-    # В будущем: if today_count >= FREE_LIMIT and not is_premium: ...
+
+    allowed, _ = await consume_ai_request(user_id)
+    if not allowed:
+        await callback.answer("⚠️ Лимит ИИ-запросов на сегодня исчерпан (3 в день). Попробуйте завтра.", show_alert=True)
+        return
 
     await callback.message.edit_text(
         "🧠 <b>Анализирую ваше питание...</b>\n\n"

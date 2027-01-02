@@ -65,7 +65,7 @@ async def check_daily_streaks():
         async with aiosqlite.connect(DB_PATH) as db:
             async with db.execute(
                 """SELECT user_id, current_streak FROM user_points 
-                   WHERE current_streak > 0 AND last_action_date = date('now')"""
+                   WHERE current_streak > 0 AND last_action_date = date('now', 'localtime')"""
             ) as cursor:
                 rows = await cursor.fetchall()
 

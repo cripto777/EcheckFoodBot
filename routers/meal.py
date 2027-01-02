@@ -6,7 +6,7 @@ from aiogram.fsm.context import FSMContext
 import aiohttp
 
 from config import BOT_TOKEN
-from database import log_user_action, log_daily_meal
+from database import log_user_action, log_daily_meal, consume_ai_request
 from ai_service import analyze_meal_with_ai, analyze_meal_from_text
 from routers.common import (
     MealAnalysisState,
@@ -95,6 +95,16 @@ async def choose_text_mode(callback: types.CallbackQuery, state: FSMContext):
 @router.message(MealAnalysisState.waiting_for_photo, F.photo)
 async def process_meal_photo(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
+
+    allowed, _ = await consume_ai_request(user_id)
+    if not allowed:
+        await message.answer(
+            "⚠️ Лимит ИИ-запросов на сегодня исчерпан (3 в день). Попробуйте снова завтра.",
+            reply_markup=get_main_menu_keyboard(),
+        )
+        await state.clear()
+        return
+
     status_msg = await message.answer("🍽️ Анализирую блюдо на фото...")
 
     photo = message.photo[-1]
@@ -130,6 +140,15 @@ async def process_text_description(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     if not message.text or len(message.text.strip()) < 3:
         await message.answer("Пожалуйста, опишите блюдо подробнее.")
+        return
+
+    allowed, _ = await consume_ai_request(user_id)
+    if not allowed:
+        await message.answer(
+            "⚠️ Лимит ИИ-запросов на сегодня исчерпан (3 в день). Попробуйте снова завтра.",
+            reply_markup=get_main_menu_keyboard(),
+        )
+        await state.clear()
         return
 
     status_msg = await message.answer("🍽️ Считаю калории и БЖУ...")
@@ -247,6 +266,15 @@ async def process_clarification(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     if not message.text or len(message.text.strip()) < 3:
         await message.answer("Пожалуйста, опишите подробнее.")
+        return
+
+    allowed, _ = await consume_ai_request(user_id)
+    if not allowed:
+        await message.answer(
+            "⚠️ Лимит ИИ-запросов на сегодня исчерпан (3 в день). Попробуйте снова завтра.",
+            reply_markup=get_main_menu_keyboard(),
+        )
+        await state.clear()
         return
 
     status_msg = await message.answer("🔄 Пересчитываю с учётом уточнений...")

@@ -8,6 +8,7 @@ import aiohttp
 from config import BOT_TOKEN
 from database import (
     log_check, increment_user_checks, log_learned_additive, log_user_action,
+    consume_ai_request,
 )
 from ai_service import extract_text_with_ai, analyze_label_with_ai
 from analyzers import (
@@ -40,6 +41,16 @@ async def start_check(callback: types.CallbackQuery, state: FSMContext):
 @router.message(AnalysisState.waiting_for_photo, F.photo)
 async def process_label_photo(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
+
+    allowed, _ = await consume_ai_request(user_id)
+    if not allowed:
+        await message.answer(
+            "⚠️ Лимит ИИ-запросов на сегодня исчерпан (3 в день). Попробуйте снова завтра.",
+            reply_markup=get_main_menu_keyboard(),
+        )
+        await state.clear()
+        return
+
     status_msg = await message.answer("🔍 Этап 1/3: Извлекаю текст с фото...")
 
     photo = message.photo[-1]

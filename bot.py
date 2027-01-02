@@ -1,23 +1,8 @@
 """Точка входа: инициализация бота и подключение роутеров."""
 
-import sys
-import subprocess
 import asyncio
 import logging
-
-# --- ЖЕЛЕЗОБЕТОННАЯ УСТАНОВКА ЗАВИСИМОСТЕЙ ---
-def ensure_packages_installed():
-    required = ["aiosqlite", "apscheduler"]
-    for pkg in required:
-        try:
-            __import__(pkg.replace("-", "_"))
-        except ImportError:
-            print(f"⏳ Установка {pkg}...")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", pkg])
-            print(f"✅ {pkg} установлен!")
-
-ensure_packages_installed()
-# ------------------------------------------------
+import sys
 
 from aiogram import Bot, Dispatcher
 from dotenv import load_dotenv
@@ -37,7 +22,15 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# --- ИНИЦИАЛИЗАЦИЯ ---
+# --- ПРОВЕРКА ТОКЕНА ---
+
+if not BOT_TOKEN:
+    logger.error("❌ BOT_TOKEN не задан. Добавьте его в переменные окружения (или в .env).")
+    sys.exit(1)
+
+if ":" not in BOT_TOKEN:
+    logger.error("❌ BOT_TOKEN имеет неверный формат. Скопируйте токен из @BotFather.")
+    sys.exit(1)
 
 if not OPENROUTER_API_KEY or not OPENROUTER_API_KEY.startswith("sk-or-"):
     logger.error("⚠️ OPENROUTER_API_KEY не найден или неверный формат!")

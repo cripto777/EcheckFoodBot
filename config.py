@@ -9,6 +9,12 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Часовой пояс для дат, напоминаний и SQLite-запросов (Минск, UTC+3)
+import time as _time
+os.environ.setdefault("TZ", "Europe/Minsk")
+if hasattr(_time, "tzset"):
+    _time.tzset()
+
 # --- ПУТИ ---
 DATA_DIR = os.getenv("DATA_DIR", ".")
 DB_PATH = os.path.join(DATA_DIR, "bot.db")
@@ -18,6 +24,7 @@ LEARNED_DB_PATH = os.path.join(DATA_DIR, "learned_additives.json")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
+AI_DAILY_LIMIT = 3  # Сколько ИИ-запросов может сделать один пользователь в день
 MODEL_NAME = "qwen/qwen2.5-vl-72b-instruct"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_REFERER = "https://github.com/cripto777/EcheckFoodBot"

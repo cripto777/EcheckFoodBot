@@ -4,12 +4,12 @@ import logging
 import json
 import re
 import aiohttp
-from config import OPENROUTER_API_KEY
+from config import OPENROUTER_API_KEY, MODEL_NAME
 
 logger = logging.getLogger(__name__)
 
 # Используемая модель
-MODEL = "qwen/qwen-2.5-72b-instruct"
+MODEL = MODEL_NAME  # модель со зрением — для фото этикеток и блюд
 MODEL_TEXT = "qwen/qwen-2.5-72b-instruct"
 
 

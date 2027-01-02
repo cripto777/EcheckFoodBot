@@ -4,17 +4,50 @@ import os
 import json
 import aiosqlite
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from config import DB_PATH, DATA_DIR
 
 logger = logging.getLogger(__name__)
+
+LOCAL_TZ = ZoneInfo("Europe/Minsk")
+
+
+def local_now() -> datetime:
+    """Текущее время по Минску (наивное, чтобы формат совпадал с прежними записями)."""
+    return datetime.now(LOCAL_TZ).replace(tzinfo=None)
+
+
+def local_today() -> str:
+    return local_now().strftime("%Y-%m-%d")
+
+
+_shared_db: aiosqlite.Connection | None = None
+
+
+async def _connect_db() -> aiosqlite.Connection:
+    """Одно общее соединение с SQLite и режим WAL."""
+    global _shared_db
+    if _shared_db is None:
+        db = await aiosqlite.connect(DB_PATH)
+        await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute("PRAGMA busy_timeout=5000")
+        _shared_db = db
+    return _shared_db
+
+
+@asynccontextmanager
+async def _db():
+    db = await _connect_db()
+    yield db
 
 
 async def init_db():
     """Создаёт все таблицы при старте бота."""
     os.makedirs(DATA_DIR, exist_ok=True)
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -216,6 +249,15 @@ async def init_db():
             except aiosqlite.OperationalError:
                 pass
 
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS ai_daily_usage (
+                user_id INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, date)
+            )
+        """)
+
         # Индексы
         await db.execute("CREATE INDEX IF NOT EXISTS idx_checks_user ON checks(user_id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_checks_timestamp ON checks(timestamp)")
@@ -239,8 +281,8 @@ async def init_db():
 # --- ПОЛЬЗОВАТЕЛИ ---
 
 async def upsert_user(user_id: int, username: str, first_name: str):
-    now = datetime.utcnow().isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    now = local_now().isoformat()
+    async with _db() as db:
         async with db.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,)) as cursor:
             exists = await cursor.fetchone()
 
@@ -258,13 +300,13 @@ async def upsert_user(user_id: int, username: str, first_name: str):
 
 
 async def increment_user_checks(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute("UPDATE users SET total_checks = total_checks + 1 WHERE user_id = ?", (user_id,))
         await db.commit()
 
 
 async def set_reminders_enabled(user_id: int, enabled: bool):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute(
             "UPDATE users SET reminders_enabled = ? WHERE user_id = ?",
             (1 if enabled else 0, user_id)
@@ -273,7 +315,7 @@ async def set_reminders_enabled(user_id: int, enabled: bool):
 
 
 async def get_users_with_reminders() -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             "SELECT user_id FROM users WHERE reminders_enabled = 1"
         ) as cursor:
@@ -284,8 +326,8 @@ async def get_users_with_reminders() -> list:
 # --- ПРОВЕРКИ ЭТИКЕТОК ---
 
 async def log_check(user_id: int, status: str, additives_found: int, new_additives_learned: int):
-    now = datetime.utcnow().isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    now = local_now().isoformat()
+    async with _db() as db:
         await db.execute(
             "INSERT INTO checks (user_id, timestamp, status, additives_found, new_additives_learned) VALUES (?, ?, ?, ?, ?)",
             (user_id, now, status, additives_found, new_additives_learned)
@@ -294,8 +336,8 @@ async def log_check(user_id: int, status: str, additives_found: int, new_additiv
 
 
 async def log_learned_additive(code: str, name: str, user_id: int):
-    now = datetime.utcnow().isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    now = local_now().isoformat()
+    async with _db() as db:
         await db.execute(
             "INSERT INTO learned_additives_log (code, name, learned_at, learned_from_user_id) VALUES (?, ?, ?, ?)",
             (code, name, now, user_id)
@@ -307,9 +349,9 @@ async def log_learned_additive(code: str, name: str, user_id: int):
 
 async def log_daily_meal(user_id: int, meal_description: str, calories: float,
                          proteins: float, fats: float, carbs: float, confidence: str = "medium"):
-    now = datetime.utcnow()
+    now = local_now()
     date_str = now.strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute(
             """INSERT INTO daily_meals
                (user_id, date, meal_description, calories, proteins, fats, carbs, confidence, timestamp)
@@ -320,8 +362,8 @@ async def log_daily_meal(user_id: int, meal_description: str, calories: float,
 
 
 async def get_today_meals(user_id: int) -> list:
-    date_str = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    date_str = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         async with db.execute(
             """SELECT meal_description, calories, proteins, fats, carbs, confidence, timestamp
                FROM daily_meals WHERE user_id = ? AND date = ? ORDER BY timestamp DESC""",
@@ -331,8 +373,8 @@ async def get_today_meals(user_id: int) -> list:
 
 
 async def get_today_totals(user_id: int) -> dict:
-    date_str = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    date_str = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         async with db.execute(
             """SELECT SUM(calories), SUM(proteins), SUM(fats), SUM(carbs), COUNT(*)
                FROM daily_meals WHERE user_id = ? AND date = ?""",
@@ -353,7 +395,7 @@ async def get_today_totals(user_id: int) -> dict:
 # --- НАПОМИНАНИЯ О ПРИЁМАХ ПИЩИ ---
 
 async def get_or_create_reminder(user_id: int) -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             "SELECT breakfast_time, lunch_time, dinner_time, breakfast_enabled, lunch_enabled, dinner_enabled FROM meal_reminders WHERE user_id = ?",
             (user_id,)
@@ -385,7 +427,7 @@ async def get_or_create_reminder(user_id: int) -> dict:
 
 async def update_reminder_time(user_id: int, meal_type: str, new_time: str):
     column = f"{meal_type}_time"
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute(
             f"UPDATE meal_reminders SET {column} = ? WHERE user_id = ?",
             (new_time, user_id)
@@ -395,7 +437,7 @@ async def update_reminder_time(user_id: int, meal_type: str, new_time: str):
 
 async def toggle_reminder_meal(user_id: int, meal_type: str, enabled: bool):
     column = f"{meal_type}_enabled"
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute(
             f"UPDATE meal_reminders SET {column} = ? WHERE user_id = ?",
             (1 if enabled else 0, user_id)
@@ -410,7 +452,7 @@ async def get_users_for_reminder(meal_type: str, current_hour: str) -> list:
     hour_start = f"{current_hour}:00"
     hour_end = f"{current_hour}:59"
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             f"""SELECT mr.user_id 
                 FROM meal_reminders mr
@@ -430,8 +472,8 @@ async def get_users_for_reminder(meal_type: str, current_hour: str) -> list:
 async def save_user_profile(user_id: int, weight: float, height: float, age: int,
                             gender: str, activity_level: str, goal_type: str,
                             target_weight: float = None, weigh_in_day: int = None):
-    now = datetime.utcnow().isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    now = local_now().isoformat()
+    async with _db() as db:
         async with db.execute("SELECT user_id FROM user_profiles WHERE user_id = ?", (user_id,)) as cursor:
             exists = await cursor.fetchone()
 
@@ -458,7 +500,7 @@ async def save_user_profile(user_id: int, weight: float, height: float, age: int
 
 
 async def get_user_profile(user_id: int) -> dict | None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT weight, height, age, gender, activity_level, goal_type, 
                       custom_calories, custom_proteins, custom_fats, custom_carbs, 
@@ -487,8 +529,8 @@ async def get_user_profile(user_id: int) -> dict | None:
 
 
 async def update_goal_type(user_id: int, goal_type: str):
-    now = datetime.utcnow().isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    now = local_now().isoformat()
+    async with _db() as db:
         await db.execute(
             "UPDATE user_profiles SET goal_type = ?, updated_at = ? WHERE user_id = ?",
             (goal_type, now, user_id)
@@ -497,7 +539,7 @@ async def update_goal_type(user_id: int, goal_type: str):
 
 
 async def get_users_with_completed_profiles() -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             "SELECT COUNT(*) FROM user_profiles WHERE profile_completed = 1"
         ) as cursor:
@@ -506,7 +548,7 @@ async def get_users_with_completed_profiles() -> int:
 
 
 async def get_goal_distribution() -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT goal_type, COUNT(*) as count
                FROM user_profiles
@@ -575,9 +617,9 @@ def calculate_daily_goals(weight: float, height: float, age: int,
 # --- УЧЁТ ВЕСА ---
 
 async def save_weight(user_id: int, weight: float):
-    now = datetime.utcnow()
+    now = local_now()
     date_str = now.strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute(
             """INSERT INTO weight_log (user_id, date, weight, timestamp)
                VALUES (?, ?, ?, ?)""",
@@ -587,7 +629,7 @@ async def save_weight(user_id: int, weight: float):
 
 
 async def get_weight_history(user_id: int, limit: int = 10) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT date, weight, timestamp
                FROM weight_log
@@ -606,7 +648,7 @@ async def get_latest_weight(user_id: int) -> dict | None:
 
 
 async def get_users_for_weigh_in(day_of_week: int) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT user_id FROM user_profiles
                WHERE weigh_in_day = ?
@@ -762,9 +804,9 @@ async def save_workout(user_id: int, exercise_type: str, duration_minutes: int,
                        distance_km: float = None, distance_m: int = None,
                        sets: int = None, reps_json: str = None, total_reps: int = None):
     """Сохраняет запись о тренировке."""
-    now = datetime.utcnow()
+    now = local_now()
     date_str = now.strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute(
             """INSERT INTO workouts 
                (user_id, session_id, workout_type, duration_minutes, calories_burned, date, timestamp,
@@ -778,8 +820,8 @@ async def save_workout(user_id: int, exercise_type: str, duration_minutes: int,
 
 async def get_calories_burned_today(user_id: int) -> float:
     """Возвращает суммарные сожжённые калории за сегодня."""
-    date_str = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    date_str = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         async with db.execute(
             """SELECT COALESCE(SUM(calories_burned), 0) FROM workouts
                WHERE user_id = ? AND date = ?""",
@@ -791,8 +833,8 @@ async def get_calories_burned_today(user_id: int) -> float:
 
 async def get_workouts_count_today(user_id: int) -> int:
     """Считает количество уникальных сессий тренировок за сегодня."""
-    date_str = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    date_str = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         async with db.execute(
             """SELECT COUNT(DISTINCT session_id) FROM workouts
                WHERE user_id = ? AND date = ? AND session_id != ''""",
@@ -804,7 +846,7 @@ async def get_workouts_count_today(user_id: int) -> int:
 
 async def get_session_summary(session_id: str) -> dict:
     """Возвращает сводку по сессии тренировки."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT workout_type, duration_minutes, calories_burned, 
                       distance_km, distance_m, sets, total_reps, timestamp
@@ -843,7 +885,7 @@ async def get_session_summary(session_id: str) -> dict:
 
 async def get_workout_sessions(user_id: int, limit: int = 10) -> list:
     """Возвращает историю тренировок, сгруппированную по сессиям."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT DISTINCT session_id, date, 
                       SUM(duration_minutes) as total_duration,
@@ -867,7 +909,7 @@ async def get_workout_sessions(user_id: int, limit: int = 10) -> list:
         exercises_count = row[4]
         
         # Получаем упражнения этой сессии
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with _db() as db:
             async with db.execute(
                 """SELECT workout_type, distance_km, distance_m, sets, total_reps
                    FROM workouts
@@ -903,7 +945,7 @@ async def get_workout_sessions(user_id: int, limit: int = 10) -> list:
 
 async def get_exercise_progress(user_id: int, exercise_type: str) -> dict:
     """Возвращает прогресс пользователя по конкретному упражнению."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT COUNT(*), 
                       COALESCE(SUM(duration_minutes), 0),
@@ -981,7 +1023,7 @@ async def get_exercise_progress(user_id: int, exercise_type: str) -> dict:
             """SELECT COALESCE(SUM(duration_minutes), 0), COUNT(*)
                FROM workouts
                WHERE user_id = ? AND workout_type = ?
-                 AND date >= date('now', '-7 days')""",
+                 AND date >= date('now', 'localtime', '-7 days')""",
             (user_id, exercise_type)
         ) as cursor:
             row = await cursor.fetchone()
@@ -1036,7 +1078,7 @@ async def check_and_update_record(user_id: int, exercise_type: str,
 # --- НЕДЕЛЬНАЯ СТАТИСТИКА ---
 
 async def get_week_stats(user_id: int) -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT date,
                       SUM(calories) as calories,
@@ -1046,7 +1088,7 @@ async def get_week_stats(user_id: int) -> dict:
                       COUNT(*) as meal_count
                FROM daily_meals
                WHERE user_id = ?
-                 AND date >= date('now', '-7 days')
+                 AND date >= date('now', 'localtime', '-7 days')
                GROUP BY date
                ORDER BY date DESC""",
             (user_id,)
@@ -1088,11 +1130,11 @@ async def get_week_stats(user_id: int) -> dict:
 
 
 async def get_weekly_top_dishes(user_id: int, limit: int = 5) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT meal_description
                FROM daily_meals
-               WHERE user_id = ? AND date >= date('now', '-7 days')""",
+               WHERE user_id = ? AND date >= date('now', 'localtime', '-7 days')""",
             (user_id,)
         ) as cursor:
             rows = await cursor.fetchall()
@@ -1111,28 +1153,28 @@ async def get_weekly_top_dishes(user_id: int, limit: int = 5) -> list:
 # --- РАСШИРЕННАЯ СТАТИСТИКА ---
 
 async def get_user_segments() -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
-            "SELECT COUNT(*) FROM users WHERE last_seen_at >= datetime('now', '-3 days')"
+            "SELECT COUNT(*) FROM users WHERE last_seen_at >= datetime('now', 'localtime', '-3 days')"
         ) as cursor:
             active = (await cursor.fetchone())[0]
 
         async with db.execute(
             """SELECT COUNT(*) FROM users
-               WHERE last_seen_at >= datetime('now', '-7 days')
-                 AND last_seen_at < datetime('now', '-3 days')"""
+               WHERE last_seen_at >= datetime('now', 'localtime', '-7 days')
+                 AND last_seen_at < datetime('now', 'localtime', '-3 days')"""
         ) as cursor:
             medium = (await cursor.fetchone())[0]
 
         async with db.execute(
             """SELECT COUNT(*) FROM users
-               WHERE last_seen_at >= datetime('now', '-30 days')
-                 AND last_seen_at < datetime('now', '-7 days')"""
+               WHERE last_seen_at >= datetime('now', 'localtime', '-30 days')
+                 AND last_seen_at < datetime('now', 'localtime', '-7 days')"""
         ) as cursor:
             inactive = (await cursor.fetchone())[0]
 
         async with db.execute(
-            "SELECT COUNT(*) FROM users WHERE last_seen_at < datetime('now', '-30 days')"
+            "SELECT COUNT(*) FROM users WHERE last_seen_at < datetime('now', 'localtime', '-30 days')"
         ) as cursor:
             dead = (await cursor.fetchone())[0]
 
@@ -1148,25 +1190,25 @@ async def get_user_segments() -> dict:
 
 
 async def get_users_by_segment(segment: str) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         if segment == "all":
             query = "SELECT user_id FROM users"
             params = ()
         elif segment == "active":
-            query = "SELECT user_id FROM users WHERE last_seen_at >= datetime('now', '-3 days')"
+            query = "SELECT user_id FROM users WHERE last_seen_at >= datetime('now', 'localtime', '-3 days')"
             params = ()
         elif segment == "medium":
             query = """SELECT user_id FROM users
-                       WHERE last_seen_at >= datetime('now', '-7 days')
-                         AND last_seen_at < datetime('now', '-3 days')"""
+                       WHERE last_seen_at >= datetime('now', 'localtime', '-7 days')
+                         AND last_seen_at < datetime('now', 'localtime', '-3 days')"""
             params = ()
         elif segment == "inactive":
             query = """SELECT user_id FROM users
-                       WHERE last_seen_at >= datetime('now', '-30 days')
-                         AND last_seen_at < datetime('now', '-7 days')"""
+                       WHERE last_seen_at >= datetime('now', 'localtime', '-30 days')
+                         AND last_seen_at < datetime('now', 'localtime', '-7 days')"""
             params = ()
         elif segment == "dead":
-            query = "SELECT user_id FROM users WHERE last_seen_at < datetime('now', '-30 days')"
+            query = "SELECT user_id FROM users WHERE last_seen_at < datetime('now', 'localtime', '-30 days')"
             params = ()
         else:
             return []
@@ -1177,19 +1219,19 @@ async def get_users_by_segment(segment: str) -> list:
 
 
 async def get_new_users_count() -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
-            "SELECT COUNT(*) FROM users WHERE date(first_seen_at) = date('now')"
+            "SELECT COUNT(*) FROM users WHERE date(first_seen_at) = date('now', 'localtime')"
         ) as cursor:
             today = (await cursor.fetchone())[0]
 
         async with db.execute(
-            "SELECT COUNT(*) FROM users WHERE first_seen_at >= datetime('now', '-7 days')"
+            "SELECT COUNT(*) FROM users WHERE first_seen_at >= datetime('now', 'localtime', '-7 days')"
         ) as cursor:
             week = (await cursor.fetchone())[0]
 
         async with db.execute(
-            "SELECT COUNT(*) FROM users WHERE first_seen_at >= datetime('now', '-30 days')"
+            "SELECT COUNT(*) FROM users WHERE first_seen_at >= datetime('now', 'localtime', '-30 days')"
         ) as cursor:
             month = (await cursor.fetchone())[0]
 
@@ -1197,7 +1239,7 @@ async def get_new_users_count() -> dict:
 
 
 async def get_last_registered_user() -> dict | None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT first_name, username, first_seen_at
                FROM users ORDER BY first_seen_at DESC LIMIT 1"""
@@ -1209,7 +1251,7 @@ async def get_last_registered_user() -> dict | None:
 
 
 async def get_truly_dead_users(limit: int = 20) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT u.user_id, u.first_name, u.username, u.first_seen_at
                FROM users u
@@ -1227,11 +1269,11 @@ async def get_truly_dead_users(limit: int = 20) -> list:
 
 
 async def get_user_growth_by_days(days: int = 7) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT date(first_seen_at) as day, COUNT(*) as count
                FROM users
-               WHERE first_seen_at >= datetime('now', '-{} days')
+               WHERE first_seen_at >= datetime('now', 'localtime', '-{} days')
                GROUP BY day
                ORDER BY day""".format(days)
         ) as cursor:
@@ -1240,19 +1282,19 @@ async def get_user_growth_by_days(days: int = 7) -> list:
 
 
 async def get_dau_wau_mau() -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
-            "SELECT COUNT(DISTINCT user_id) FROM users WHERE date(last_seen_at) = date('now')"
+            "SELECT COUNT(DISTINCT user_id) FROM users WHERE date(last_seen_at) = date('now', 'localtime')"
         ) as cursor:
             dau = (await cursor.fetchone())[0]
 
         async with db.execute(
-            "SELECT COUNT(DISTINCT user_id) FROM users WHERE last_seen_at >= datetime('now', '-7 days')"
+            "SELECT COUNT(DISTINCT user_id) FROM users WHERE last_seen_at >= datetime('now', 'localtime', '-7 days')"
         ) as cursor:
             wau = (await cursor.fetchone())[0]
 
         async with db.execute(
-            "SELECT COUNT(DISTINCT user_id) FROM users WHERE last_seen_at >= datetime('now', '-30 days')"
+            "SELECT COUNT(DISTINCT user_id) FROM users WHERE last_seen_at >= datetime('now', 'localtime', '-30 days')"
         ) as cursor:
             mau = (await cursor.fetchone())[0]
 
@@ -1260,21 +1302,21 @@ async def get_dau_wau_mau() -> dict:
 
 
 async def get_total_users() -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute("SELECT COUNT(*) FROM users") as cursor:
             row = await cursor.fetchone()
             return row[0] if row else 0
 
 
 async def get_total_checks() -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute("SELECT COUNT(*) FROM checks") as cursor:
             row = await cursor.fetchone()
             return row[0] if row else 0
 
 
 async def get_top_users(limit: int = 10):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             "SELECT user_id, first_name, username, total_checks FROM users ORDER BY total_checks DESC LIMIT ?",
             (limit,)
@@ -1283,7 +1325,7 @@ async def get_top_users(limit: int = 10):
 
 
 async def get_user_stats(user_id: int) -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT first_name, username, first_seen_at, last_seen_at, total_checks, subscription_status
                FROM users WHERE user_id = ?""",
@@ -1302,7 +1344,7 @@ async def get_user_stats(user_id: int) -> dict:
 # --- ПОИСК ПОЛЬЗОВАТЕЛЕЙ ---
 
 async def find_user_by_id(user_id: int) -> dict | None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT user_id, first_name, username, first_seen_at, last_seen_at, total_checks
                FROM users WHERE user_id = ?""",
@@ -1322,7 +1364,7 @@ async def find_users_by_query(query: str, limit: int = 10) -> list:
     if not query_clean:
         return []
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT user_id, first_name, username, first_seen_at, last_seen_at, total_checks
                FROM users
@@ -1344,9 +1386,9 @@ async def find_users_by_query(query: str, limit: int = 10) -> list:
 # --- УЧЁТ ВСЕХ ДЕЙСТВИЙ ---
 
 async def log_user_action(user_id: int, action_type: str, success: bool = True, metadata: str = None):
-    now = datetime.utcnow().isoformat()
+    now = local_now().isoformat()
     try:
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with _db() as db:
             await db.execute(
                 """INSERT INTO user_actions (user_id, action_type, timestamp, success, metadata)
                    VALUES (?, ?, ?, ?, ?)""",
@@ -1358,7 +1400,7 @@ async def log_user_action(user_id: int, action_type: str, success: bool = True, 
 
 
 async def get_actions_stats() -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT action_type, COUNT(*) as count
                FROM user_actions
@@ -1370,14 +1412,14 @@ async def get_actions_stats() -> dict:
 
 
 async def get_total_actions() -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute("SELECT COUNT(*) FROM user_actions") as cursor:
             row = await cursor.fetchone()
             return row[0] if row else 0
 
 
 async def get_users_with_any_actions() -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             "SELECT COUNT(DISTINCT user_id) FROM user_actions"
         ) as cursor:
@@ -1390,8 +1432,8 @@ async def get_users_with_any_actions() -> int:
 async def save_broadcast(admin_id: int, segment: str, recipients_count: int,
                          delivered_count: int, failed_count: int,
                          message_text: str, has_photo: bool, duration_seconds: int):
-    now = datetime.utcnow().isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    now = local_now().isoformat()
+    async with _db() as db:
         await db.execute(
             """INSERT INTO broadcasts
                (admin_id, segment, recipients_count, delivered_count, failed_count,
@@ -1404,7 +1446,7 @@ async def save_broadcast(admin_id: int, segment: str, recipients_count: int,
 
 
 async def get_broadcasts_history(limit: int = 10) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT id, segment, recipients_count, delivered_count, failed_count,
                       message_text, has_photo, sent_at, duration_seconds
@@ -1480,7 +1522,7 @@ ONE_TIME_ACTIONS = {
 
 
 async def get_or_create_points(user_id: int) -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             "SELECT total_points, current_streak, longest_streak, last_action_date, level FROM user_points WHERE user_id = ?",
             (user_id,)
@@ -1503,8 +1545,8 @@ async def get_or_create_points(user_id: int) -> dict:
 
 
 async def get_today_earned(user_id: int, action_type: str) -> int:
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    today = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         async with db.execute(
             """SELECT COALESCE(SUM(points), 0) FROM points_history
                WHERE user_id = ? AND action_type = ? AND date(timestamp) = ?""",
@@ -1515,8 +1557,8 @@ async def get_today_earned(user_id: int, action_type: str) -> int:
 
 
 async def has_action_today(user_id: int, action_type: str) -> bool:
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    today = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         async with db.execute(
             """SELECT COUNT(*) FROM points_history
                WHERE user_id = ? AND action_type = ? AND date(timestamp) = ?""",
@@ -1527,7 +1569,7 @@ async def has_action_today(user_id: int, action_type: str) -> bool:
 
 
 async def has_action_ever(user_id: int, action_type: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             "SELECT COUNT(*) FROM points_history WHERE user_id = ? AND action_type = ?",
             (user_id, action_type)
@@ -1537,8 +1579,8 @@ async def has_action_ever(user_id: int, action_type: str) -> bool:
 
 
 async def count_meals_today(user_id: int) -> int:
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    today = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         async with db.execute(
             """SELECT COUNT(*) FROM points_history
                WHERE user_id = ? AND action_type = 'meal_logged' AND date(timestamp) = ?""",
@@ -1549,10 +1591,10 @@ async def count_meals_today(user_id: int) -> int:
 
 
 async def add_points(user_id: int, points: int, action_type: str, description: str = ""):
-    now = datetime.utcnow()
+    now = local_now()
     today = now.strftime("%Y-%m-%d")
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute(
             """INSERT INTO points_history (user_id, action_type, points, description, timestamp)
                VALUES (?, ?, ?, ?, ?)""",
@@ -1568,7 +1610,7 @@ async def add_points(user_id: int, points: int, action_type: str, description: s
 
 
 async def update_level(user_id: int, new_level: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         await db.execute(
             "UPDATE user_points SET level = ? WHERE user_id = ?",
             (new_level, user_id)
@@ -1577,8 +1619,8 @@ async def update_level(user_id: int, new_level: int):
 
 
 async def update_streak(user_id: int, new_streak: int, new_longest: int):
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    today = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         await db.execute(
             """UPDATE user_points 
                SET current_streak = ?, longest_streak = ?, last_action_date = ?
@@ -1589,7 +1631,7 @@ async def update_streak(user_id: int, new_streak: int, new_longest: int):
 
 
 async def get_user_achievements(user_id: int) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             "SELECT achievement_code, earned_at FROM user_achievements WHERE user_id = ?",
             (user_id,)
@@ -1599,11 +1641,11 @@ async def get_user_achievements(user_id: int) -> list:
 
 
 async def grant_achievement(user_id: int, code: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         try:
             await db.execute(
                 "INSERT INTO user_achievements (user_id, achievement_code, earned_at) VALUES (?, ?, ?)",
-                (user_id, code, datetime.utcnow().isoformat())
+                (user_id, code, local_now().isoformat())
             )
             await db.commit()
             return True
@@ -1660,8 +1702,8 @@ async def award_points(user_id: int, action_type: str, points: int, description:
             return result
 
     if action_type == "weekly_weigh_in":
-        week_ago = (datetime.utcnow() - timedelta(days=7)).isoformat()
-        async with aiosqlite.connect(DB_PATH) as db:
+        week_ago = (local_now() - timedelta(days=7)).isoformat()
+        async with _db() as db:
             async with db.execute(
                 """SELECT COUNT(*) FROM points_history
                    WHERE user_id = ? AND action_type = 'weekly_weigh_in' AND timestamp > ?""",
@@ -1701,7 +1743,7 @@ async def award_points(user_id: int, action_type: str, points: int, description:
 
 
 async def _update_streak_on_action(user_id: int, points_data: dict) -> dict:
-    today = datetime.utcnow().strftime("%Y-%m-%d")
+    today = local_now().strftime("%Y-%m-%d")
     last_date = points_data.get("last_action_date")
     current_streak = points_data.get("current_streak", 0)
     longest_streak = points_data.get("longest_streak", 0)
@@ -1711,7 +1753,7 @@ async def _update_streak_on_action(user_id: int, points_data: dict) -> dict:
     if last_date == today:
         return result
 
-    yesterday = (datetime.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
+    yesterday = (local_now() - timedelta(days=1)).strftime("%Y-%m-%d")
 
     if last_date == yesterday:
         new_streak = current_streak + 1
@@ -1742,7 +1784,7 @@ async def _check_achievements(user_id: int, action_type: str, points_data: dict)
     if action_type == "workout_logged":
         if await grant_achievement(user_id, "first_workout"):
             new_achievements.append("first_workout")
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with _db() as db:
             async with db.execute(
                 "SELECT COUNT(*) FROM workouts WHERE user_id = ?", (user_id,)
             ) as cursor:
@@ -1777,10 +1819,10 @@ async def _check_achievements(user_id: int, action_type: str, points_data: dict)
 
 
 async def check_and_update_all_streaks():
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    yesterday = (datetime.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
+    today = local_now().strftime("%Y-%m-%d")
+    yesterday = (local_now() - timedelta(days=1)).strftime("%Y-%m-%d")
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT user_id, current_streak, longest_streak, last_action_date 
                FROM user_points WHERE current_streak > 0"""
@@ -1830,7 +1872,7 @@ async def award_streak_bonus(user_id: int, streak: int) -> dict:
 
 
 async def get_points_history(user_id: int, limit: int = 20) -> list:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT action_type, points, description, timestamp
                FROM points_history
@@ -1853,11 +1895,11 @@ async def get_points_history(user_id: int, limit: int = 20) -> list:
 
 async def get_week_meals_history(user_id: int) -> list:
     """Возвращает все приёмы пищи за последние 7 дней для анализа."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _db() as db:
         async with db.execute(
             """SELECT date, meal_description, calories, proteins, fats, carbs, timestamp
                FROM daily_meals
-               WHERE user_id = ? AND date >= date('now', '-7 days')
+               WHERE user_id = ? AND date >= date('now', 'localtime', '-7 days')
                ORDER BY timestamp DESC""",
             (user_id,)
         ) as cursor:
@@ -1878,8 +1920,8 @@ async def get_week_meals_history(user_id: int) -> list:
 
 async def count_menu_generations_today(user_id: int) -> int:
     """Считает, сколько раз сегодня генерировали меню (для будущих лимитов)."""
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
+    today = local_now().strftime("%Y-%m-%d")
+    async with _db() as db:
         async with db.execute(
             """SELECT COUNT(*) FROM points_history
                WHERE user_id = ? AND action_type = 'menu_generated' AND date(timestamp) = ?""",
@@ -1887,3 +1929,33 @@ async def count_menu_generations_today(user_id: int) -> int:
         ) as cursor:
             row = await cursor.fetchone()
             return row[0] if row else 0
+
+# --- ЛИМИТ ИИ-ЗАПРОСОВ ---
+
+async def consume_ai_request(user_id: int, limit: int | None = None) -> tuple[bool, int]:
+    """Списывает один ИИ-запрос. Возвращает (разрешено, осталось сегодня)."""
+    if limit is None:
+        from config import AI_DAILY_LIMIT
+        limit = AI_DAILY_LIMIT
+    today = local_today()
+    async with _db() as db:
+        async with db.execute(
+            "SELECT requests FROM ai_daily_usage WHERE user_id = ? AND date = ?",
+            (user_id, today),
+        ) as cursor:
+            row = await cursor.fetchone()
+        used = row[0] if row else 0
+        if used >= limit:
+            return False, 0
+        if row is None:
+            await db.execute(
+                "INSERT INTO ai_daily_usage (user_id, date, requests) VALUES (?, ?, 1)",
+                (user_id, today),
+            )
+        else:
+            await db.execute(
+                "UPDATE ai_daily_usage SET requests = requests + 1 WHERE user_id = ? AND date = ?",
+                (user_id, today),
+            )
+        await db.commit()
+        return True, limit - used - 1
